@@ -39,11 +39,13 @@ const (
 
 // Hello là bản tin đầu tiên mỗi bên gửi sau khi kênh đã mã hóa.
 type Hello struct {
-	Version    int    `json:"version"`
-	Role       Role   `json:"role"`
-	Round      int    `json:"round,omitempty"` // Lượt watch (Giai đoạn 4); 0 cho lượt đơn
-	Watch      bool   `json:"watch,omitempty"`
-	RejoinCode string `json:"rejoin_code,omitempty"` // Mã kết nối lại cho phiên watch khi rớt mạng
+	Version       int    `json:"version"`
+	Role          Role   `json:"role"`
+	Round         int    `json:"round,omitempty"` // Lượt watch (Giai đoạn 4); 0 cho lượt đơn
+	Watch         bool   `json:"watch,omitempty"`
+	RejoinCode    string `json:"rejoin_code,omitempty"`    // Mã kết nối lại cho phiên watch khi rớt mạng
+	Bidirectional bool   `json:"bidirectional,omitempty"`  // Bật đồng bộ 2 chiều (pha 1 Host->Join, pha 2 Join->Host)
+	ReverseCode   string `json:"reverse_code,omitempty"`   // Mã bí mật tạm thời cho pha 2 (Join->Host)
 }
 
 // ManifestStart mở luồng manifest và khai báo trước kích thước.
@@ -99,7 +101,8 @@ type Result struct {
 	Bytes         int64    `json:"bytes"`
 	Failures      []string `json:"failures,omitempty"`
 	DeleteBlocked string   `json:"delete_blocked,omitempty"`
-	DeletesHeld   int      `json:"deletes_held,omitempty"` // Xóa không được xác nhận nên bị giữ lại
+	DeletesHeld   int      `json:"deletes_held,omitempty"`   // Xóa không được xác nhận nên bị giữ lại
+	ReverseNeeded bool     `json:"reverse_needed,omitempty"` // true nếu pha 2 (Join->Host) cần chạy trong chế độ 2 chiều
 }
 
 // Partial cho biết lượt có mục thất bại (mã thoát 2 ở CLI).

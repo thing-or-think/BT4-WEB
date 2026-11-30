@@ -201,6 +201,7 @@ Or enable classic mode if you accept that risk:
 	}
 
 	watch := c.Bool("watch")
+	bidirectional := c.Bool("bidirectional")
 	quiet := c.Bool("quiet")
 	webOrigin := c.String("web-url")
 
@@ -234,7 +235,11 @@ Or enable classic mode if you accept that risk:
 			}
 			text := formatSyncInstructions(secret, relayFlags, webURL, colorEnabled)
 			if watch && !quiet {
-				text += fmt.Sprintf("Watching %s for changes (Ctrl+C to stop).\n", dir)
+				if bidirectional {
+					text += fmt.Sprintf("Watching %s for bidirectional changes (Ctrl+C to stop).\n", dir)
+				} else {
+					text += fmt.Sprintf("Watching %s for changes (Ctrl+C to stop).\n", dir)
+				}
 			}
 			return text
 		},
@@ -292,9 +297,10 @@ Or enable classic mode if you accept that risk:
 			ExcludeExact: excludeFiles,
 			Git:          c.Bool("git"),
 		},
-		Croc:     crocOptions,
-		Reporter: reporter,
-		Watch:    watch,
+		Croc:          crocOptions,
+		Reporter:      reporter,
+		Watch:         watch,
+		Bidirectional: bidirectional,
 	})
 	clearBestPublicRelayOnSendError(generatedPublicCode, err)
 	if watch {

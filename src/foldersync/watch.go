@@ -147,10 +147,13 @@ func scanHostDir(ctx context.Context, dir string, filterSpec FilterSpec, reporte
 
 // sourceWatchState giữ trạng thái của máy nguồn xuyên suốt các lần nối lại phiên croc.
 type sourceWatchState struct {
-	round       int
-	established bool
-	rejoinCode  string
-	lastResult  *Result
+	round        int
+	established  bool
+	rejoinCode   string
+	reverseCode  string
+	baseState    *SyncState
+	afterReverse bool
+	lastResult   *Result
 }
 
 // runSyncHostWatch chạy chế độ theo dõi liên tục trên máy nguồn qua một phiên croc dài,
@@ -160,6 +163,43 @@ func runSyncHostWatch(ctx context.Context, o HostOptions) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	var (
+		hostLock    *DestLock
+		hostStaging *Staging
+		hostRoot    *receivefs.Root
+		state       sourceWatchState
+	)
+	if o.Bidirectional {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("%w: %s", ErrNotDirectory, dir)
+		}
+		hostLock, err = AcquireLock(dir)
+		if err != nil {
+			return nil, err
+		}
+		defer hostLock.Release()
+		if removed, err := CleanOrphanStaging(dir); err != nil {
+			report(o.Reporter, Event{Kind: EventWarning, Message: "could not remove old staging: " + err.Error()})
+		} else if len(removed) > 0 {
+			report(o.Reporter, Event{Kind: EventWarning, Message: fmt.Sprintf("removed %d interrupted staging folder(s)", len(removed))})
+		}
+		hostStaging, err = NewStaging(dir)
+		if err != nil {
+			return nil, err
+		}
+		defer hostStaging.Remove()
+		hostRoot, err = receivefs.OpenRoot(dir)
+		if err != nil {
+			return nil, err
+		}
+		defer hostRoot.Close()
+		state.baseState, err = LoadState(dir)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// Khởi tạo Watcher trước lượt quét đầu để không bỏ sót chỉnh sửa xảy ra lúc đang quét.
 	watchOpts := o.WatchOptions
 	if watchOpts.Filter == nil {
@@ -182,7 +222,6 @@ func runSyncHostWatch(ctx context.Context, o HostOptions) (*Result, error) {
 		return nil, err
 	}
 
-	var state sourceWatchState
 	var backoff time.Duration
 	for attempt := 0; ; attempt++ {
 		if ctx.Err() != nil {
@@ -193,10 +232,7 @@ func runSyncHostWatch(ctx context.Context, o HostOptions) (*Result, error) {
 			m = initialManifest
 		} else {
 			// Xả tín hiệu watcher đã đệm trước khi quét lại toàn bộ để tránh chạy dư một lượt rỗng.
-			select {
-			case <-watcher.Changes():
-			default:
-			}
+			drainWatcher(watcher)
 			m, err = scanHostDir(ctx, dir, o.Filter, o.Reporter)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -210,27 +246,40 @@ func runSyncHostWatch(ctx context.Context, o HostOptions) (*Result, error) {
 		if err != nil {
 			return state.lastResult, err
 		}
+		var reverseCode string
+		if o.Bidirectional {
+			reverseCode, err = codephrase.Generate()
+			if err != nil {
+				return state.lastResult, err
+			}
+		}
 		roundNum := state.round + 1
 		env := &hostEnv{ctx: ctx, dir: dir, m: m}
 		session := NewSourceSession(m, env, Hello{
-			Round:      roundNum,
-			Watch:      true,
-			RejoinCode: rejoinCode,
+			Round:         roundNum,
+			Watch:         true,
+			RejoinCode:    rejoinCode,
+			Bidirectional: o.Bidirectional,
+			ReverseCode:   reverseCode,
 		})
+		isReconnecting := attempt > 0 && !state.afterReverse
+		state.afterReverse = false
 		hook := &sourceWatchHook{
-			ctx:               ctx,
-			dir:               dir,
-			filter:            o.Filter,
-			reporter:          o.Reporter,
-			reconnecting:      attempt > 0,
-			state:             &state,
-			wakeCh:            make(chan struct{}, 1),
-			pumpDone:          make(chan struct{}),
-			s:                 session,
-			manifest:          m,
-			roundNum:          roundNum,
-			roundActive:       true,
-			pendingRejoinCode: rejoinCode,
+			ctx:                ctx,
+			dir:                dir,
+			filter:             o.Filter,
+			reporter:           o.Reporter,
+			reconnecting:       isReconnecting,
+			bidirectional:      o.Bidirectional,
+			state:              &state,
+			wakeCh:             make(chan struct{}, 1),
+			pumpDone:           make(chan struct{}),
+			s:                  session,
+			manifest:           m,
+			roundNum:           roundNum,
+			roundActive:        true,
+			pendingRejoinCode:  rejoinCode,
+			pendingReverseCode: reverseCode,
 		}
 
 		ops := o.Croc
@@ -241,6 +290,9 @@ func runSyncHostWatch(ctx context.Context, o HostOptions) (*Result, error) {
 			// Không bao giờ dùng lại mã ban đầu để kết nối lại (tránh bị đoán mã trực tuyến).
 			ops.SharedSecret = state.rejoinCode
 			ops.RoomName = ""
+			ops.SendInstructions = func(string, string) string { return "" }
+			ops.ShowQrCode = false
+			ops.DisableClipboard = true
 		}
 
 		attemptCtx, cancelAttempt := context.WithCancel(ctx)
@@ -268,6 +320,35 @@ func runSyncHostWatch(ctx context.Context, o HostOptions) (*Result, error) {
 		if hook.fatalErr != nil {
 			return state.lastResult, hook.fatalErr
 		}
+		if o.Bidirectional && hook.needReverse {
+			r2, revErr := runBidirReverseReceive(ctx, dir, hostRoot, hostStaging, state.baseState, o, state.reverseCode)
+			if ctx.Err() != nil {
+				return state.lastResult, nil
+			}
+			if revErr != nil {
+				if isFatalWatchError(revErr) {
+					return mergeResults(state.lastResult, r2), revErr
+				}
+				backoff = nextWatchBackoff(backoff)
+				report(o.Reporter, Event{
+					Kind:    EventReconnecting,
+					Message: fmt.Sprintf("reconnecting in %s after error: %v", backoff, revErr),
+				})
+				if !waitWatchBackoff(ctx, backoff) {
+					return state.lastResult, nil
+				}
+				continue
+			}
+			state.lastResult = mergeResults(state.lastResult, r2)
+			report(o.Reporter, Event{Kind: EventResult, Result: state.lastResult})
+			if newSt, err := saveDirState(ctx, dir, o.Filter); err == nil {
+				state.baseState = newSt
+			}
+			drainWatcher(watcher)
+			state.afterReverse = true
+			backoff = 0
+			continue
+		}
 		if sendErr == nil {
 			return state.lastResult, nil
 		}
@@ -292,11 +373,12 @@ func runSyncHostWatch(ctx context.Context, o HostOptions) (*Result, error) {
 
 // sourceWatchHook nối vòng đời nhiều lượt watch của máy nguồn vào croc.SyncRounds.
 type sourceWatchHook struct {
-	ctx          context.Context
-	dir          string
-	filter       FilterSpec
-	reporter     Reporter
-	reconnecting bool
+	ctx           context.Context
+	dir           string
+	filter        FilterSpec
+	reporter      Reporter
+	reconnecting  bool
+	bidirectional bool
 
 	state *sourceWatchState
 
@@ -308,13 +390,15 @@ type sourceWatchHook struct {
 	pumpDone      chan struct{}
 
 	// Chỉ truy cập trên goroutine điều khiển của croc trong suốt phiên.
-	s                 *Session
-	manifest          *Manifest
-	roundNum          int
-	roundActive       bool
-	pendingRejoinCode string
-	reconnectedSent   bool
-	fatalErr          error
+	s                  *Session
+	manifest           *Manifest
+	roundNum           int
+	roundActive        bool
+	pendingRejoinCode  string
+	pendingReverseCode string
+	needReverse        bool
+	reconnectedSent    bool
+	fatalErr           error
 }
 
 var (
@@ -397,6 +481,16 @@ func handleWatchKeepalive(m message.Message, send func(message.Message) error) (
 }
 
 func (h *sourceWatchHook) Handle(m message.Message, send func(message.Message) error) error {
+	if h.bidirectional && m.Type == message.TypeSyncPing && string(m.Bytes) == bidirWakePayload {
+		if err := send(message.Message{Type: message.TypeSyncPong}); err != nil {
+			return err
+		}
+		h.mu.Lock()
+		h.changePending = true
+		h.mu.Unlock()
+		h.signalWake()
+		return nil
+	}
 	if handled, err := handleWatchKeepalive(m, send); handled {
 		if err != nil && isFatalWatchError(err) {
 			h.fatalErr = err
@@ -433,7 +527,22 @@ func (h *sourceWatchHook) Handle(m message.Message, send func(message.Message) e
 		h.state.rejoinCode = h.pendingRejoinCode
 		r := h.s.Result()
 		h.state.lastResult = r
-		report(h.reporter, Event{Kind: EventResult, Result: r})
+		if h.bidirectional && r != nil {
+			if r.ReverseNeeded && !r.DryRun {
+				h.needReverse = true
+				h.state.reverseCode = h.pendingReverseCode
+			} else if !r.DryRun {
+				st := StateFromManifest(h.manifest)
+				if err := SaveState(h.dir, st); err == nil {
+					h.state.baseState = st
+				}
+				report(h.reporter, Event{Kind: EventResult, Result: r})
+			} else {
+				report(h.reporter, Event{Kind: EventResult, Result: r})
+			}
+		} else {
+			report(h.reporter, Event{Kind: EventResult, Result: r})
+		}
 	}
 	return sendAll(send, msgs, nil)
 }
@@ -495,16 +604,27 @@ func (h *sourceWatchHook) startNextRound(send func(message.Message) error) error
 	if err != nil {
 		return err
 	}
+	var reverseCode string
+	if h.bidirectional {
+		reverseCode, err = codephrase.Generate()
+		if err != nil {
+			return err
+		}
+	}
 	h.state.round++
 	h.roundNum = h.state.round
 	h.manifest = m
 	h.pendingRejoinCode = rejoinCode
+	h.pendingReverseCode = reverseCode
+	h.needReverse = false
 	h.roundActive = true
 	env := &hostEnv{ctx: h.ctx, dir: h.dir, m: m}
 	h.s = NewSourceSession(m, env, Hello{
-		Round:      h.roundNum,
-		Watch:      true,
-		RejoinCode: rejoinCode,
+		Round:         h.roundNum,
+		Watch:         true,
+		RejoinCode:    rejoinCode,
+		Bidirectional: h.bidirectional,
+		ReverseCode:   reverseCode,
 	})
 	report(h.reporter, Event{Kind: EventRoundStart, Message: fmt.Sprintf("round %d", h.roundNum)})
 	msgs, err := h.s.Start()
@@ -520,6 +640,9 @@ func (h *sourceWatchHook) KeepOpen() bool {
 		return false
 	}
 	h.roundActive = false
+	if h.needReverse {
+		return false
+	}
 	if h.ctx.Err() != nil {
 		return false
 	}
@@ -542,18 +665,32 @@ func (h *sourceWatchHook) NextFiles() ([]croc.FileInfo, []croc.FileInfo, int) {
 
 // destWatchState giữ trạng thái chế độ watch của máy đích xuyên suốt các lần nối lại.
 type destWatchState struct {
-	watch      bool
-	round      int
-	rejoinCode string
-	lastResult *Result
+	watch         bool
+	bidirectional bool
+	round         int
+	rejoinCode    string
+	reverseCode   string
+	reverseNeeded bool
+	baseState     *SyncState
+	filter        FilterSpec
+	afterReverse  bool
+	lastResult    *Result
 }
 
-// runSyncJoinLoop chạy máy đích: tự theo Hello.Watch của nguồn. Nếu nguồn không bật watch,
-// hành vi và giá trị trả về giống hệt lượt đơn; nếu nguồn bật watch, giữ phiên mở qua nhiều
-// lượt và tự nối lại bằng RejoinCode mới nhất (giữ nguyên khóa đích và staging).
+// runSyncJoinLoop chạy máy đích: tự theo Hello.Watch và Hello.Bidirectional của nguồn.
+// Nếu nguồn không bật watch, hành vi và giá trị trả về giống hệt lượt đơn;
+// nếu nguồn bật watch, giữ phiên mở qua nhiều lượt và tự nối lại bằng RejoinCode mới nhất.
+// Nếu nguồn bật bidirectional, tự chạy pha 2 (Join->Host) khi có thay đổi cục bộ và lưu snapshot.
 func runSyncJoinLoop(ctx context.Context, dir string, root *receivefs.Root, staging *Staging, o JoinOptions) (*Result, error) {
 	var state destWatchState
 	var backoff time.Duration
+	var joinWatcher *Watcher
+	defer func() {
+		if joinWatcher != nil {
+			_ = joinWatcher.Close()
+		}
+	}()
+
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			if ctx.Err() != nil {
@@ -563,16 +700,64 @@ func runSyncJoinLoop(ctx context.Context, dir string, root *receivefs.Root, stag
 				return state.lastResult, err
 			}
 		}
+		isReconnecting := attempt > 0 && !state.afterReverse
+		state.afterReverse = false
+
+		attemptCtx, cancelAttempt := context.WithCancel(ctx)
+		pumpCtx, cancelPump := context.WithCancel(attemptCtx)
+
 		env := &joinEnv{ctx: ctx, dir: dir, root: root, staging: staging, o: o}
-		session := NewDestSession(env, o.Diff, Hello{Watch: attempt > 0})
+		session := NewDestSession(env, o.Diff, Hello{Watch: attempt > 0, Bidirectional: state.bidirectional})
 		hook := &destWatchHook{
 			ctx:          ctx,
 			env:          env,
 			diff:         o.Diff,
 			reporter:     o.Reporter,
-			reconnecting: attempt > 0,
+			reconnecting: isReconnecting,
 			state:        &state,
 			s:            session,
+			wakeCh:       make(chan struct{}, 1),
+		}
+		var pumpStarted bool
+		var pumpDone chan struct{}
+		startJoinPump := func() {
+			if pumpStarted || joinWatcher == nil {
+				return
+			}
+			pumpStarted = true
+			pumpDone = make(chan struct{})
+			go func() {
+				defer close(pumpDone)
+				for {
+					select {
+					case <-pumpCtx.Done():
+						return
+					case _, ok := <-joinWatcher.Changes():
+						if !ok {
+							return
+						}
+						hook.onLocalChange()
+					}
+				}
+			}()
+		}
+		hook.ensureWatcher = func() {
+			if joinWatcher == nil {
+				wOpts := o.WatchOptions
+				if wOpts.Filter == nil {
+					wOpts.Filter = NewFilter(state.filter)
+				}
+				w, err := NewWatcher(ctx, dir, wOpts)
+				if err != nil {
+					report(o.Reporter, Event{Kind: EventWarning, Message: "could not start destination watcher: " + err.Error()})
+					return
+				}
+				joinWatcher = w
+			}
+			startJoinPump()
+		}
+		hook.drainLocalWatcher = func() {
+			drainWatcher(joinWatcher)
 		}
 
 		ops := o.Croc
@@ -588,17 +773,60 @@ func runSyncJoinLoop(ctx context.Context, dir string, root *receivefs.Root, stag
 			ops.RoomName = ""
 		}
 
-		attemptCtx, cancelAttempt := context.WithCancel(ctx)
 		client, err := newClient(attemptCtx, ops)
 		if err != nil {
+			cancelPump()
 			cancelAttempt()
 			if state.watch && ctx.Err() != nil {
 				return state.lastResult, nil
 			}
 			return state.lastResult, err
 		}
+		if state.bidirectional && state.watch && joinWatcher != nil {
+			startJoinPump()
+		}
 		recvErr := client.Receive()
+		cancelPump()
+		if pumpStarted {
+			<-pumpDone
+		}
 		cancelAttempt()
+
+		if state.bidirectional && state.reverseNeeded {
+			state.reverseNeeded = false
+			r2, revErr := runBidirReverseSend(ctx, dir, state.filter, o, state.reverseCode)
+			if revErr != nil {
+				if !state.watch {
+					return mergeResults(state.lastResult, r2), revErr
+				}
+				if ctx.Err() != nil {
+					return state.lastResult, nil
+				}
+				if isFatalWatchError(revErr) {
+					return mergeResults(state.lastResult, r2), revErr
+				}
+				backoff = nextWatchBackoff(backoff)
+				report(o.Reporter, Event{
+					Kind:    EventReconnecting,
+					Message: fmt.Sprintf("reconnecting in %s after error: %v", backoff, revErr),
+				})
+				if !waitWatchBackoff(ctx, backoff) {
+					return state.lastResult, nil
+				}
+				continue
+			}
+			state.lastResult = mergeResults(state.lastResult, r2)
+			if newSt, err := saveDirState(ctx, dir, state.filter); err == nil {
+				state.baseState = newSt
+			}
+			drainWatcher(joinWatcher)
+			if !state.watch {
+				return state.lastResult, nil
+			}
+			state.afterReverse = true
+			backoff = 0
+			continue
+		}
 
 		if !state.watch {
 			if recvErr != nil {
@@ -650,10 +878,32 @@ type destWatchHook struct {
 	reporter     Reporter
 	reconnecting bool
 
-	state           *destWatchState
-	s               *Session
-	reconnectedSent bool
-	fatalErr        error
+	state             *destWatchState
+	s                 *Session
+	reconnectedSent   bool
+	fatalErr          error
+	mu                sync.Mutex
+	changePending     bool
+	wakeCh            chan struct{}
+	ensureWatcher     func()
+	drainLocalWatcher func()
+}
+
+func (h *destWatchHook) onLocalChange() {
+	h.mu.Lock()
+	h.changePending = true
+	h.mu.Unlock()
+	h.signalWake()
+}
+
+func (h *destWatchHook) signalWake() {
+	if h.wakeCh == nil {
+		return
+	}
+	select {
+	case h.wakeCh <- struct{}{}:
+	default:
+	}
 }
 
 var (
@@ -715,6 +965,27 @@ func (h *destWatchHook) handleInitialHello(m message.Message, send func(message.
 		return err
 	}
 	peer := h.s.PeerHello()
+	if peer.Bidirectional {
+		if h.state.baseState == nil {
+			st, err := LoadState(h.env.dir)
+			if err != nil {
+				h.fatalErr = err
+				return err
+			}
+			h.state.baseState = st
+		}
+		h.state.bidirectional = true
+		if peer.ReverseCode != "" {
+			h.state.reverseCode = peer.ReverseCode
+		}
+		h.s.SetDiffOptions(DiffOptions{
+			Checksum:      h.diff.Checksum,
+			Bidirectional: true,
+			BaseState:     h.state.baseState,
+			SrcIsHost:     true,
+			Delete:        true,
+		})
+	}
 	if h.reconnecting {
 		if !peer.Watch {
 			err := protoErr("source disabled watch mode after reconnect")
@@ -745,6 +1016,9 @@ func (h *destWatchHook) handleInitialHello(m message.Message, send func(message.
 		if peer.RejoinCode != "" {
 			h.state.rejoinCode = peer.RejoinCode
 		}
+		if peer.Bidirectional && h.ensureWatcher != nil {
+			h.ensureWatcher()
+		}
 		report(h.reporter, Event{Kind: EventRoundStart, Message: fmt.Sprintf("round %d", round)})
 	}
 	return sendAll(send, msgs, nil)
@@ -765,7 +1039,21 @@ func (h *destWatchHook) handleNextRoundHello(m message.Message, send func(messag
 		h.fatalErr = err
 		return err
 	}
-	next := NewDestSession(h.env, h.diff, Hello{Round: peer.Round, Watch: peer.Watch})
+	diffOpts := h.diff
+	if h.state.bidirectional || peer.Bidirectional {
+		h.state.bidirectional = true
+		if peer.ReverseCode != "" {
+			h.state.reverseCode = peer.ReverseCode
+		}
+		diffOpts = DiffOptions{
+			Checksum:      h.diff.Checksum,
+			Bidirectional: true,
+			BaseState:     h.state.baseState,
+			SrcIsHost:     true,
+			Delete:        true,
+		}
+	}
+	next := NewDestSession(h.env, diffOpts, Hello{Round: peer.Round, Watch: peer.Watch, Bidirectional: h.state.bidirectional})
 	handleMsgs, err := next.Handle(m)
 	if err != nil {
 		if isFatalWatchError(err) {
@@ -815,19 +1103,53 @@ func (h *destWatchHook) BeforeFinish(send func(message.Message) error) error {
 		}
 		return err
 	}
-	h.state.lastResult = h.s.Result()
+	r := h.s.Result()
+	h.state.lastResult = r
+	if h.state.bidirectional {
+		if h.s.src != nil {
+			h.state.filter = h.s.src.Filter
+		}
+		h.state.reverseNeeded = r != nil && r.ReverseNeeded && !r.DryRun
+		if !h.state.reverseNeeded && r != nil && !r.DryRun {
+			if newSt, err := saveDirState(h.ctx, h.env.dir, h.state.filter); err == nil {
+				h.state.baseState = newSt
+			}
+			if h.drainLocalWatcher != nil {
+				h.drainLocalWatcher()
+			}
+		}
+	}
 	return sendAll(send, msgs, nil)
 }
 
 func (h *destWatchHook) Wake() <-chan struct{} {
-	return nil
+	return h.wakeCh
 }
 
-func (h *destWatchHook) OnWake(func(message.Message) error) error {
-	return nil
+func (h *destWatchHook) OnWake(send func(message.Message) error) error {
+	if h.ctx.Err() != nil {
+		return h.ctx.Err()
+	}
+	if !h.state.bidirectional || !h.state.watch {
+		return nil
+	}
+	if h.s == nil || !h.s.Done() {
+		return nil
+	}
+	h.mu.Lock()
+	pending := h.changePending
+	h.changePending = false
+	h.mu.Unlock()
+	if !pending {
+		return nil
+	}
+	return send(message.Message{Type: message.TypeSyncPing, Bytes: []byte(bidirWakePayload)})
 }
 
 func (h *destWatchHook) KeepOpen() bool {
+	if h.state.bidirectional && h.state.reverseNeeded {
+		return false
+	}
 	if !h.state.watch {
 		return false
 	}
@@ -836,6 +1158,12 @@ func (h *destWatchHook) KeepOpen() bool {
 	}
 	if h.s == nil || !h.s.Done() {
 		return false
+	}
+	h.mu.Lock()
+	pending := h.changePending
+	h.mu.Unlock()
+	if pending {
+		h.signalWake()
 	}
 	return true
 }

@@ -53,12 +53,13 @@ func report(r Reporter, e Event) {
 
 // HostOptions cấu hình máy nguồn (croc sync <dir>).
 type HostOptions struct {
-	Dir          string
-	Filter       FilterSpec
-	Croc         croc.Options // relay, mã, transport...; IsSender và SyncHook do RunSyncHost đặt
-	Reporter     Reporter
-	Watch        bool         // bật chế độ theo dõi liên tục trên một phiên croc dài
-	WatchOptions WatchOptions // tùy chọn cho Watcher khi Watch=true (giá trị 0 dùng mặc định)
+	Dir           string
+	Filter        FilterSpec
+	Croc          croc.Options // relay, mã, transport...; IsSender và SyncHook do RunSyncHost đặt
+	Reporter      Reporter
+	Watch         bool         // bật chế độ theo dõi liên tục trên một phiên croc dài
+	WatchOptions  WatchOptions // tùy chọn cho Watcher khi Watch=true (giá trị 0 dùng mặc định)
+	Bidirectional bool         // bật đồng bộ 2 chiều (Host <-> Join) với snapshot và newest-wins
 }
 
 // JoinOptions cấu hình máy đích.
@@ -68,8 +69,9 @@ type JoinOptions struct {
 	Croc croc.Options // relay, mã...; IsSender, ReceiveRoot, SyncHook do RunSyncJoin đặt
 	// Decide xem kế hoạch và trả quyết định; nil nghĩa là tiến hành, không xác nhận xóa
 	// quá 50% (các xóa đó bị giữ lại và báo trong Result.DeletesHeld).
-	Decide   func(*Plan) (Decision, error)
-	Reporter Reporter
+	Decide       func(*Plan) (Decision, error)
+	Reporter     Reporter
+	WatchOptions WatchOptions // tùy chọn cho Watcher khi máy đích tham gia chế độ 2 chiều --watch
 }
 
 // newClient là điểm tạo croc client.
@@ -89,6 +91,9 @@ var hostTest struct {
 func RunSyncHost(ctx context.Context, o HostOptions) (*Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if o.Bidirectional {
+		return runBidirHost(ctx, o)
 	}
 	if o.Watch {
 		return runSyncHostWatch(ctx, o)

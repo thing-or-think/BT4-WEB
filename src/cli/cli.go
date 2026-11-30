@@ -159,6 +159,7 @@ func newApp() *cli.App {
 				&cli.BoolFlag{Name: "git", Usage: "enable .gitignore respect / don't sync ignored files"},
 				&cli.BoolFlag{Name: "qrcode", Aliases: []string{"qr"}, Usage: "show the web sync URL as a qrcode"},
 				&cli.BoolFlag{Name: "watch", Usage: "keep watching the folder and sync changes continuously"},
+				&cli.BoolFlag{Name: "bidirectional", Aliases: []string{"b"}, Usage: "sync changes in both directions (newest-wins, propagates deletes via snapshot)"},
 				&cli.BoolFlag{Name: "no-local", Usage: "disable local relay when syncing"},
 				&cli.BoolFlag{Name: "delete", Usage: "delete destination files that are not in the source"},
 				&cli.BoolFlag{Name: "dry-run", Usage: "show planned changes without modifying the destination"},

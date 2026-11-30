@@ -81,9 +81,10 @@ type Session struct {
 	needSizes  map[string]int64
 	needOrder  []string
 	accepted   map[string]bool
-	result     *Result
-	srcChanged []string
-	compares   int
+	result        *Result
+	srcChanged    []string
+	compares      int
+	reverseNeeded bool
 }
 
 // NewSourceSession tạo phiên cho máy nguồn với manifest đã quét.
@@ -363,13 +364,27 @@ func (s *Session) requestHashes(paths []string, next func() ([]message.Message, 
 	return encodePathLists(message.TypeSyncHashRequest, paths)
 }
 
+// SetDiffOptions cập nhật DiffOptions của phiên đích (ví dụ bật Bidirectional sau khi nhận Hello).
+func (s *Session) SetDiffOptions(opts DiffOptions) { s.opts = opts }
+
 // compare chạy diff; nếu cần hash tầng 2 thì hash đích tại chỗ và hỏi nguồn.
 func (s *Session) compare() ([]message.Message, error) {
 	s.compares++
 	if s.compares > 3 {
 		return nil, errors.New("foldersync: hashes still missing after hashing; destination changed during sync")
 	}
-	plan, needHash, err := Compare(s.src, s.dst, s.opts)
+	var (
+		plan     *Plan
+		needHash []string
+		err      error
+	)
+	if s.opts.Bidirectional {
+		var rev bool
+		plan, needHash, rev, err = CompareBidirectional(s.src, s.dst, s.opts.BaseState, s.opts, s.opts.SrcIsHost)
+		s.reverseNeeded = rev
+	} else {
+		plan, needHash, err = Compare(s.src, s.dst, s.opts)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -478,6 +493,7 @@ func (s *Session) Finish() ([]message.Message, error) {
 	if err != nil {
 		return nil, s.fail(err)
 	}
+	r.ReverseNeeded = s.reverseNeeded
 	s.result = r
 	msg, err := encodeMsg(message.TypeSyncResult, r)
 	if err != nil {

@@ -27,6 +27,16 @@ type DiffOptions struct {
 	// thời gian sửa hoặc quyền tệp (ví dụ trình duyệt web). Đổi tên chỉ khác
 	// hoa/thường vẫn tạo Touch vì đổi tên không phải metadata.
 	IgnoreMetadata bool
+
+	// Bidirectional bật chế độ diff 3 chiều (CompareBidirectional) dựa trên BaseState.
+	Bidirectional bool
+
+	// BaseState là ảnh chụp lần đồng bộ gần nhất dùng trong chế độ Bidirectional.
+	BaseState *SyncState
+
+	// SrcIsHost cho biết bên gửi của pha hiện tại có phải Host ban đầu hay không
+	// (dùng làm tie-breaker khi hai tệp xung đột có cùng ModTime).
+	SrcIsHost bool
 }
 
 // pair là một mục nguồn và mục đích tương ứng (nil nếu đích chưa có).
