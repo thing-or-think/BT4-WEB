@@ -337,6 +337,93 @@ func TestBidirectionalWatch(t *testing.T) {
 	}
 }
 
+func TestBidirectionalModifyBothSides(t *testing.T) {
+	r := startRelay(t)
+	hostDir := t.TempDir()
+	joinDir := t.TempDir()
+
+	writeTestFile(t, filepath.Join(hostDir, "doc.txt"), "aaaa")
+
+	secret := fmt.Sprintf("%d-folder-sync-bidir-mod", 8700+roomCounter.Add(1))
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	wOpts := WatchOptions{Quiet: 80 * time.Millisecond, MaxWait: 250 * time.Millisecond}
+	var hostErr, joinErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, hostErr = RunSyncHost(ctx, HostOptions{
+			Dir:           hostDir,
+			Croc:          crocOptions(r, secret, true),
+			Watch:         true,
+			WatchOptions:  wOpts,
+			Bidirectional: true,
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(100 * time.Millisecond)
+		jOps := crocOptions(r, secret, false)
+		jOps.RelayPorts = append([]string(nil), r.ports...)
+		_, joinErr = RunSyncJoin(ctx, JoinOptions{
+			Dir:          joinDir,
+			Croc:         jOps,
+			WatchOptions: wOpts,
+			Decide: func(*Plan) (Decision, error) {
+				return Decision{Proceed: true, ConfirmDeletes: true}, nil
+			},
+		})
+	}()
+
+	waitForFile := func(path, want string) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			b, err := os.ReadFile(path)
+			if err == nil && string(b) == want {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		b, err := os.ReadFile(path)
+		t.Fatalf("timed out waiting for %s == %q (got %q, err=%v)", path, want, string(b), err)
+	}
+
+	// 1. Khởi tạo: "aaaa" từ Host -> Join.
+	waitForFile(filepath.Join(joinDir, "doc.txt"), "aaaa")
+
+	// 2. Sửa file cùng kích thước trên Join ("aaaa" -> "bbbb") -> phải đồng bộ về Host.
+	time.Sleep(20 * time.Millisecond)
+	writeTestFile(t, filepath.Join(joinDir, "doc.txt"), "bbbb")
+	waitForFile(filepath.Join(hostDir, "doc.txt"), "bbbb")
+
+	// 3. Sửa file cùng kích thước trên Host ("bbbb" -> "cccc") -> phải đồng bộ sang Join.
+	time.Sleep(20 * time.Millisecond)
+	writeTestFile(t, filepath.Join(hostDir, "doc.txt"), "cccc")
+	waitForFile(filepath.Join(joinDir, "doc.txt"), "cccc")
+
+	// 4. Sửa file khác kích thước trên Join ("cccc" -> "edited-longer-on-join") -> đồng bộ về Host.
+	time.Sleep(20 * time.Millisecond)
+	writeTestFile(t, filepath.Join(joinDir, "doc.txt"), "edited-longer-on-join")
+	waitForFile(filepath.Join(hostDir, "doc.txt"), "edited-longer-on-join")
+
+	// 5. Sửa file khác kích thước trên Host ("edited-longer-on-join" -> "short-host") -> đồng bộ sang Join.
+	time.Sleep(20 * time.Millisecond)
+	writeTestFile(t, filepath.Join(hostDir, "doc.txt"), "short-host")
+	waitForFile(filepath.Join(joinDir, "doc.txt"), "short-host")
+
+	cancel()
+	wg.Wait()
+	if hostErr != nil {
+		t.Fatalf("host watch error: %v", hostErr)
+	}
+	if joinErr != nil {
+		t.Fatalf("join watch error: %v", joinErr)
+	}
+}
+
 func writeTestFile(t *testing.T, p, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
