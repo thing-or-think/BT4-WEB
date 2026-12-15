@@ -159,6 +159,23 @@ type sourceWatchState struct {
 // runSyncHostWatch chạy chế độ theo dõi liên tục trên máy nguồn qua một phiên croc dài,
 // tự kết nối lại bằng RejoinCode khi rớt mạng cho tới khi ctx bị hủy hoặc gặp lỗi nghiêm trọng.
 func runSyncHostWatch(ctx context.Context, o HostOptions) (*Result, error) {
+	return runSyncHostWatchWithChanges(ctx, o, nil)
+}
+
+func drainChangeChan(ch <-chan struct{}) {
+	if ch == nil {
+		return
+	}
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
+func runSyncHostWatchWithChanges(ctx context.Context, o HostOptions, externalChanges <-chan struct{}) (*Result, error) {
 	dir, err := filepath.Abs(o.Dir)
 	if err != nil {
 		return nil, err
@@ -201,18 +218,23 @@ func runSyncHostWatch(ctx context.Context, o HostOptions) (*Result, error) {
 	}
 
 	// Khởi tạo Watcher trước lượt quét đầu để không bỏ sót chỉnh sửa xảy ra lúc đang quét.
-	watchOpts := o.WatchOptions
-	if watchOpts.Filter == nil {
-		watchOpts.Filter = NewFilter(o.Filter)
-	}
-	watcher, err := NewWatcher(ctx, dir, watchOpts)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, nil
+	var watcher *Watcher
+	changesCh := externalChanges
+	if changesCh == nil {
+		watchOpts := o.WatchOptions
+		if watchOpts.Filter == nil {
+			watchOpts.Filter = NewFilter(o.Filter)
 		}
-		return nil, err
+		watcher, err = NewWatcher(ctx, dir, watchOpts)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, nil
+			}
+			return nil, err
+		}
+		defer watcher.Close()
+		changesCh = watcher.Changes()
 	}
-	defer watcher.Close()
 
 	initialManifest, err := scanHostDir(ctx, dir, o.Filter, o.Reporter)
 	if err != nil {
@@ -233,6 +255,7 @@ func runSyncHostWatch(ctx context.Context, o HostOptions) (*Result, error) {
 		} else {
 			// Xả tín hiệu watcher đã đệm trước khi quét lại toàn bộ để tránh chạy dư một lượt rỗng.
 			drainWatcher(watcher)
+			drainChangeChan(externalChanges)
 			m, err = scanHostDir(ctx, dir, o.Filter, o.Reporter)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -306,7 +329,7 @@ func runSyncHostWatch(ctx context.Context, o HostOptions) (*Result, error) {
 		}
 
 		pumpCtx, cancelPump := context.WithCancel(attemptCtx)
-		go hook.runWakePump(pumpCtx, watcher.Changes())
+		go hook.runWakePump(pumpCtx, changesCh)
 
 		files, folders := sourceFileInfos(dir, m)
 		sendErr := client.Send(files, nil, folders)

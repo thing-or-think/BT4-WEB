@@ -51,6 +51,18 @@ func WithMaxRoomsOpen(maxRoomsOpen int) serverOptsFunc {
 	}
 }
 
+// WithMaxSlavesPerRoom sets the maximum number of concurrent slaves allowed in
+// a single multi-peer hub room.
+func WithMaxSlavesPerRoom(maxSlaves int) serverOptsFunc {
+	return func(s *server) error {
+		if maxSlaves <= 0 {
+			return fmt.Errorf("max slaves per room must be positive")
+		}
+		s.maxSlavesPerRoom = maxSlaves
+		return nil
+	}
+}
+
 // WithMaxPendingHandshakes sets the maximum number of connections that may be
 // performing the initial relay handshake at the same time.
 func WithMaxPendingHandshakes(maxPendingHandshakes int) serverOptsFunc {

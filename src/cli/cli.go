@@ -160,6 +160,8 @@ func newApp() *cli.App {
 				&cli.BoolFlag{Name: "qrcode", Aliases: []string{"qr"}, Usage: "show the web sync URL as a qrcode"},
 				&cli.BoolFlag{Name: "watch", Usage: "keep watching the folder and sync changes continuously"},
 				&cli.BoolFlag{Name: "bidirectional", Aliases: []string{"b"}, Usage: "sync changes in both directions (newest-wins, propagates deletes via snapshot)"},
+				&cli.BoolFlag{Name: "master", Usage: "run as master serving multiple slaves continuously (1-to-N mirror)"},
+				&cli.StringFlag{Name: "slave", Usage: "run as slave mirroring master with this group code (auto-creates folder, auto-deletes)"},
 				&cli.BoolFlag{Name: "no-local", Usage: "disable local relay when syncing"},
 				&cli.BoolFlag{Name: "delete", Usage: "delete destination files that are not in the source"},
 				&cli.BoolFlag{Name: "dry-run", Usage: "show planned changes without modifying the destination"},

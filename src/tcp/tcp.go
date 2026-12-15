@@ -31,6 +31,7 @@ type server struct {
 	roomPaired   func()
 	roomProtocol func(RoomProtocol)
 	rooms        roomMap
+	multiRooms   multiRoomMap
 	started      chan struct{}
 
 	maxPendingHandshakes          int
@@ -39,6 +40,7 @@ type server struct {
 	handshakeTimeout              time.Duration
 	pendingHandshakes             *pendingHandshakeLimiter
 	maxRoomsOpen                  int
+	maxSlavesPerRoom              int
 	roomCleanupInterval           time.Duration
 	roomTTL                       time.Duration
 	sourceJoinLimit               int
@@ -98,6 +100,7 @@ func newDefaultServer() *server {
 	s.firstMessageTimeout = DEFAULT_FIRST_MESSAGE_TIMEOUT
 	s.handshakeTimeout = DEFAULT_HANDSHAKE_TIMEOUT
 	s.maxRoomsOpen = DEFAULT_MAX_ROOMS_OPEN
+	s.maxSlavesPerRoom = DefaultMaxSlavesPerRoom
 	s.roomCleanupInterval = DEFAULT_ROOM_CLEANUP_INTERVAL
 	s.roomTTL = DEFAULT_ROOM_TTL
 	s.sourceJoinLimit = DEFAULT_SOURCE_JOIN_LIMIT
@@ -208,6 +211,9 @@ func (s *server) startWithListener(listener net.Listener) (err error) {
 	s.rooms.Lock()
 	s.rooms.rooms = make(map[string]roomInfo)
 	s.rooms.Unlock()
+	s.multiRooms.Lock()
+	s.multiRooms.rooms = make(map[string]*multiRoom)
+	s.multiRooms.Unlock()
 	s.pendingHandshakes = newPendingHandshakeLimiter(s.maxPendingHandshakes, s.maxPendingHandshakesPerSource)
 	s.admissionLimits = newAdmissionLimiter(s.sourceJoinLimit, s.roomJoinLimit, s.joinLimitWindow)
 
@@ -335,6 +341,10 @@ func (s *server) serve(listener net.Listener) error {
 				connection.Close()
 				return
 			}
+			if isMultiRoom(room) {
+				connection.Close()
+				return
+			}
 			ticker := time.NewTicker(1 * time.Second)
 			defer ticker.Stop()
 			for {
@@ -404,6 +414,7 @@ func (s *server) deleteOldRooms() {
 				time.Sleep(time.Millisecond)
 			}
 			log.Debug("stop room cleanup fired")
+			s.deleteAllMultiRooms()
 			s.rooms.Lock()
 			for room := range s.rooms.rooms {
 				roomsToDelete = append(roomsToDelete, room)
@@ -599,6 +610,10 @@ func (s *server) clientCommunication(c *comm.Comm, handshake handshakeResult) (r
 			return room, err
 		}
 		return room, ErrAdmissionLimited
+	}
+
+	if role, roomID, ok := ParseMultiRoom(room); ok {
+		return room, s.handleMultiRoom(c, role, roomID, sendAdmission)
 	}
 
 	admission := s.admitToRoom(room, c)
@@ -1061,6 +1076,8 @@ func HandshakeTCPServerCapability(c *comm.Comm, password, room string) (banner s
 	if !bytes.Equal(data, []byte("ok")) {
 		if bytes.Equal(data, []byte("rate limited")) {
 			err = ErrAdmissionLimited
+		} else if bytes.Equal(data, []byte("room not ready")) {
+			err = ErrRoomNotReady
 		} else {
 			err = fmt.Errorf("relay admission rejected")
 		}

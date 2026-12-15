@@ -51,8 +51,10 @@ func (e *ExitError) ExitCode() int {
 }
 
 var (
-	runSyncHost = foldersync.RunSyncHost
-	runSyncJoin = foldersync.RunSyncJoin
+	runSyncHost   = foldersync.RunSyncHost
+	runSyncJoin   = foldersync.RunSyncJoin
+	runSyncMaster = foldersync.RunSyncMaster
+	runSyncSlave  = foldersync.RunSyncSlave
 )
 
 var syncSourceOnlyFlags = []string{
@@ -78,13 +80,38 @@ func syncCommand(c *cli.Context) error {
 }
 
 func runSync(c *cli.Context) error {
+	isMaster := c.Bool("master")
+	slaveCode := strings.TrimSpace(c.String("slave"))
+	isSlave := c.IsSet("slave")
 	envSecret := strings.TrimSpace(os.Getenv("CROC_SECRET"))
-	isDestination := envSecret != ""
+
+	if isMaster && isSlave {
+		return errors.New("--master and --slave cannot be used together")
+	}
+	if isMaster && envSecret != "" {
+		return errors.New("--master cannot be used with CROC_SECRET")
+	}
+	if isMaster && c.Bool("bidirectional") {
+		return errors.New("--master cannot be combined with --bidirectional (master is 1-to-N mirror)")
+	}
+	if isSlave {
+		if slaveCode == "" {
+			slaveCode = envSecret
+		}
+		if slaveCode == "" {
+			return errors.New("--slave requires a group code: croc sync --slave <code> <folder>")
+		}
+		if c.Bool("bidirectional") {
+			return errors.New("--slave cannot be combined with --bidirectional")
+		}
+	}
+
+	isDestination := isSlave || envSecret != ""
 
 	if err := validateSyncFlags(c, isDestination); err != nil {
 		return err
 	}
-	dir, err := validateSyncDir(c)
+	dir, err := validateSyncDir(c, isSlave)
 	if err != nil {
 		return err
 	}
@@ -96,6 +123,12 @@ func runSync(c *cli.Context) error {
 	reporter := newSyncReporter(out, dir, c.Bool("quiet"))
 	reporter.color = colorEnabled
 
+	if isMaster {
+		return syncMaster(c, dir, reporter, out, colorEnabled)
+	}
+	if isSlave {
+		return syncSlave(c, dir, slaveCode, reporter, out, colorEnabled)
+	}
 	if isDestination {
 		return syncJoin(c, dir, envSecret, reporter, out, colorEnabled)
 	}
@@ -126,7 +159,7 @@ func validateSyncFlags(c *cli.Context, isDestination bool) error {
 	return nil
 }
 
-func validateSyncDir(c *cli.Context) (string, error) {
+func validateSyncDir(c *cli.Context, allowMissing bool) (string, error) {
 	switch c.Args().Len() {
 	case 0:
 		return "", errors.New("must specify a folder: croc sync <folder>")
@@ -139,6 +172,9 @@ func validateSyncDir(c *cli.Context) (string, error) {
 	info, err := os.Stat(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if allowMissing {
+				return dir, nil
+			}
 			return "", fmt.Errorf("folder does not exist: %s", dir)
 		}
 		return "", fmt.Errorf("cannot access folder %s: %w", dir, err)
@@ -392,11 +428,213 @@ func syncJoin(c *cli.Context, dir, secret string, reporter *syncReporter, out io
 	return syncResultError(res)
 }
 
+func syncMaster(c *cli.Context, dir string, reporter *syncReporter, out io.Writer, colorEnabled bool) error {
+	transport, err := croc.ParseTransportMode(c.String("transport"))
+	if err != nil {
+		return err
+	}
+
+	var excludeStrings []string
+	for v := range strings.SplitSeq(c.String("exclude"), ",") {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if v != "" {
+			excludeStrings = append(excludeStrings, v)
+		}
+	}
+	var excludeFiles []string
+	for v := range strings.SplitSeq(c.String("exclude-file"), ",") {
+		v = utils.NormalizeRelativePath(strings.TrimSpace(v))
+		if v != "" && v != "." {
+			excludeFiles = append(excludeFiles, v)
+		}
+	}
+
+	const (
+		defaultSyncPort      = 9009
+		defaultSyncTransfers = 4
+	)
+	ports := make([]string, defaultSyncTransfers+1)
+	for i := 0; i <= defaultSyncTransfers; i++ {
+		ports[i] = strconv.Itoa(defaultSyncPort + i)
+	}
+
+	quiet := c.Bool("quiet")
+	crocOptions := croc.Options{
+		SharedSecret:     c.String("code"),
+		IsSender:         true,
+		Debug:            c.Bool("debug"),
+		NoPrompt:         true,
+		RelayAddress:     c.String("relay"),
+		RelayAddress6:    c.String("relay6"),
+		DisableLocal:     c.Bool("no-local"),
+		OnlyLocal:        c.Bool("local"),
+		RelayPorts:       ports,
+		RelayPassword:    determinePass(c),
+		NoCompress:       c.Bool("no-compress"),
+		Curve:            c.String("curve"),
+		ThrottleUpload:   c.String("throttleUpload"),
+		MulticastAddress: c.String("multicast"),
+		Quiet:            quiet,
+		DisableClipboard: true,
+		NoUpdateCheck:    c.Bool("no-update-check"),
+		Transport:        transport,
+	}
+	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
+		crocOptions.RelayAddress6 = ""
+	} else if crocOptions.RelayAddress6 != models.DEFAULT_RELAY6 {
+		crocOptions.RelayAddress = ""
+	}
+
+	downgradedTransport, err := resolveSendTransport(&crocOptions)
+	if err != nil {
+		return err
+	}
+	writeTailcatRelayFallbackWarning(os.Stderr, crocOptions.Quiet, downgradedTransport)
+
+	publicRelayMode := usesPublicRelay(c, crocOptions)
+	if len(crocOptions.SharedSecret) == 0 {
+		if publicRelayMode {
+			relayIndex, err := selectPublicRelay(c.Context, tcp.MeasureServerLatencyContext)
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					if !quiet {
+						fmt.Fprintln(out, "Stopped master.")
+					}
+					return nil
+				}
+				return err
+			}
+			crocOptions.SharedSecret, err = codephrase.GenerateForRelay(relayIndex, len(publicrelay.Relays()))
+			if err == nil {
+				err = assignPublicRelay(&crocOptions, relayIndex)
+			}
+			if err != nil {
+				return fmt.Errorf("could not generate group code: %w", err)
+			}
+		} else {
+			crocOptions.SharedSecret, err = codephrase.Generate()
+			if err != nil {
+				return fmt.Errorf("could not generate group code: %w", err)
+			}
+		}
+	} else if publicRelayMode {
+		if err = assignPublicRelayForCode(&crocOptions); err != nil {
+			return fmt.Errorf("could not select public relay: %w", err)
+		}
+	}
+
+	relayFlags := ""
+	if !publicRelayMode {
+		if crocOptions.RelayAddress != "" && crocOptions.RelayAddress != models.DEFAULT_RELAY {
+			relayFlags = fmt.Sprintf("--relay %s ", crocOptions.RelayAddress)
+		} else if crocOptions.RelayAddress6 != "" && crocOptions.RelayAddress6 != models.DEFAULT_RELAY6 {
+			relayFlags = fmt.Sprintf("--relay6 %s ", crocOptions.RelayAddress6)
+		}
+		if crocOptions.RelayPassword != "" && crocOptions.RelayPassword != models.DEFAULT_PASSPHRASE {
+			relayFlags += fmt.Sprintf("--pass %s ", crocOptions.RelayPassword)
+		}
+	}
+	reporter.masterRelayFlags = strings.TrimSpace(relayFlags)
+
+	err = runSyncMaster(c.Context, foldersync.MasterOptions{
+		Dir: dir,
+		Filter: foldersync.FilterSpec{
+			Exclude:      excludeStrings,
+			ExcludeExact: excludeFiles,
+			Git:          c.Bool("git"),
+		},
+		Croc:     crocOptions,
+		Reporter: reporter,
+	})
+	if err == nil || errors.Is(err, context.Canceled) {
+		if !quiet {
+			fmt.Fprintln(out, "Stopped master.")
+		}
+		return nil
+	}
+	return err
+}
+
+func syncSlave(c *cli.Context, dir, secret string, reporter *syncReporter, out io.Writer, colorEnabled bool) error {
+	crocOptions := croc.Options{
+		SharedSecret:     secret,
+		IsSender:         false,
+		Debug:            c.Bool("debug"),
+		NoPrompt:         true,
+		RelayAddress:     c.String("relay"),
+		RelayAddress6:    c.String("relay6"),
+		RelayPassword:    determinePass(c),
+		OnlyLocal:        c.Bool("local"),
+		IP:               c.String("ip"),
+		Overwrite:        true,
+		Curve:            c.String("curve"),
+		TestFlag:         c.Bool("testing"),
+		MulticastAddress: c.String("multicast"),
+		Quiet:            c.Bool("quiet"),
+		DisableClipboard: true,
+		NoUpdateCheck:    c.Bool("no-update-check"),
+		Transport:        croc.TransportAuto,
+	}
+	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
+		crocOptions.RelayAddress6 = ""
+	} else if crocOptions.RelayAddress6 != models.DEFAULT_RELAY6 {
+		crocOptions.RelayAddress = ""
+	}
+	if usesPublicRelay(c, crocOptions) {
+		if err := assignPublicRelayForCode(&crocOptions); err != nil {
+			return fmt.Errorf("could not select public relay: %w", err)
+		}
+	}
+
+	dryRun := c.Bool("dry-run")
+	quiet := c.Bool("quiet")
+	if !quiet {
+		fmt.Fprintf(out, "Slave mirroring %s from master (Ctrl+C to stop)...\n", dir)
+	}
+
+	var decideFn func(*foldersync.Plan) (foldersync.Decision, error)
+	if dryRun {
+		decideFn = func(plan *foldersync.Plan) (foldersync.Decision, error) {
+			return decideSync(plan, syncDecideOptions{
+				Ctx:        c.Context,
+				DryRun:     true,
+				Yes:        true,
+				Quiet:      quiet,
+				Watch:      true,
+				IsTerminal: syncStdinIsTerminal(),
+				In:         os.Stdin,
+				Out:        out,
+				Color:      colorEnabled,
+			})
+		}
+	}
+
+	res, err := runSyncSlave(c.Context, foldersync.SlaveOptions{
+		Dir:      dir,
+		Checksum: c.Bool("checksum"),
+		DryRun:   dryRun,
+		Croc:     crocOptions,
+		Decide:   decideFn,
+		Reporter: reporter,
+	})
+	if err == nil || errors.Is(err, context.Canceled) {
+		if !quiet {
+			fmt.Fprintln(out, "Stopped slave.")
+		}
+		return nil
+	}
+	if res != nil && dryRun {
+		writeSyncSummary(out, res, quiet, colorEnabled)
+	}
+	return err
+}
+
 type syncReporter struct {
-	w      io.Writer
-	folder string
-	quiet  bool
-	color  bool
+	w                io.Writer
+	folder           string
+	quiet            bool
+	color            bool
+	masterRelayFlags string
 
 	mu    sync.Mutex
 	watch bool
@@ -464,6 +702,18 @@ func (r *syncReporter) Report(e foldersync.Event) {
 		fmt.Fprintf(r.w, "%s\n", formatReconnectingEvent(e.Message))
 	case foldersync.EventReconnected:
 		fmt.Fprintln(r.w, "Reconnected.")
+	case foldersync.EventMasterReady:
+		cmd := "croc "
+		if r.masterRelayFlags != "" {
+			cmd += r.masterRelayFlags + " "
+		}
+		cmd += fmt.Sprintf("sync --slave '%s' <folder>", e.Message)
+		fmt.Fprintf(r.w, "Master watching %s for multiple slaves (Ctrl+C to stop).\nOn each slave computer, run:\n  %s\n",
+			r.folder, termui.Color(cmd, termui.Cyan, r.color))
+	case foldersync.EventSlaveConnected:
+		fmt.Fprintf(r.w, "[master] %s\n", e.Message)
+	case foldersync.EventSlaveDisconnected:
+		fmt.Fprintf(r.w, "[master] %s\n", e.Message)
 	}
 }
 

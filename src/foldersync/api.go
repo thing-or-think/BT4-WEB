@@ -22,9 +22,12 @@ const (
 	EventCommitted    EventKind = "committed"    // đích đã commit xong
 	EventResult       EventKind = "result"       // nguồn nhận được sync-result
 	EventWarning      EventKind = "warning"      // mục bị bỏ qua, staging mồ côi đã dọn...
-	EventRoundStart   EventKind = "round_start"  // bắt đầu một lượt đồng bộ ("round N")
-	EventReconnecting EventKind = "reconnecting" // đang chờ thử kết nối lại trong chế độ watch
-	EventReconnected  EventKind = "reconnected"  // đã kết nối lại thành công trong chế độ watch
+	EventRoundStart        EventKind = "round_start"        // bắt đầu một lượt đồng bộ ("round N")
+	EventReconnecting      EventKind = "reconnecting"       // đang chờ thử kết nối lại trong chế độ watch
+	EventReconnected       EventKind = "reconnected"        // đã kết nối lại thành công trong chế độ watch
+	EventMasterReady       EventKind = "master_ready"       // master đã mở phòng hub và sẵn sàng nhận slave
+	EventSlaveConnected    EventKind = "slave_connected"    // một slave mới đã kết nối vào master
+	EventSlaveDisconnected EventKind = "slave_disconnected" // một slave đã ngắt kết nối khỏi master
 )
 
 // Event là một mốc tiến trình của lượt sync.
